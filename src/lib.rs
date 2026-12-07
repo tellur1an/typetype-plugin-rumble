@@ -11,7 +11,7 @@ mod host;
 #[cfg(target_arch = "wasm32")]
 mod exports {
     use crate::host::ServerHttp;
-    use crate::protocol::{Channel, Envelope, Resolved, SearchPage, SearchRequest, UrlRequest, Video};
+    use crate::protocol::{Channel, Envelope, PageRequest, Resolved, SearchPage, SearchRequest, UrlRequest, Video};
     use crate::service::Service;
     use extism_pdk::{FnResult, Json, plugin_fn};
     use serde_json::Value;
@@ -46,6 +46,11 @@ mod exports {
     pub fn channel(Json(req): Json<UrlRequest>) -> FnResult<Json<Envelope<Channel>>> {
         Ok(Json(service().channel(&req.url, &req.page).into()))
     }
+
+    #[plugin_fn]
+    pub fn trending(Json(req): Json<PageRequest>) -> FnResult<Json<Envelope<SearchPage>>> {
+        Ok(Json(service().trending(&req.page).into()))
+    }
 }
 
 /// The manifest the server reads before it runs anything else.
@@ -58,13 +63,14 @@ pub fn manifest() -> serde_json::Value {
         "description": "Rumble videos, livestreams, channels, and search.",
         "license": "MIT",
         "homepage": "https://github.com/tellur1an/typetype-plugin-rumble",
-        "capabilities": ["search", "video", "channel"],
+        "capabilities": ["search", "video", "channel", "trending"],
         "network": {
             "fetch": ["rumble.com"],
             "media": ["rumble.com", "*.rumble.com", "*.cdn.rumble.cloud", "*.rumble.cloud"],
             "urls": ["rumble.com", "www.rumble.com"]
         },
         "tests": [
+            {"function": "trending", "input": {}, "nonEmpty": true},
             {"function": "search", "input": {"query": "news"}, "nonEmpty": true}
         ]
     })
@@ -77,6 +83,9 @@ mod tests {
         let m = crate::manifest();
         assert_eq!(m["id"], "com.tellur1an.rumble");
         assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(m["capabilities"], serde_json::json!(["search", "video", "channel"]));
+        assert_eq!(
+            m["capabilities"],
+            serde_json::json!(["search", "video", "channel", "trending"])
+        );
     }
 }

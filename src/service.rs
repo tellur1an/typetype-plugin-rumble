@@ -27,6 +27,68 @@ impl<H: Http> Service<H> {
         resolve_kind(url)
     }
 
+    pub fn trending(&self, page: &str) -> Result<SearchPage, Report> {
+        if !page.is_empty() {
+            return Ok(SearchPage::default());
+        }
+
+        let urls = vec![
+            format!("https://{HOST}/service.php?api=7&name=media.search&q=live&sort=date"),
+            format!("https://{HOST}/service.php?api=7&name=media.search&q=live&sort=views"),
+        ];
+        let mut live_items = Vec::new();
+        let mut fallback_items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut last_err = None;
+
+        for (req_url, resp) in urls.iter().zip(self.http.get_all(&urls, BATCH_TIMEOUT_MS)) {
+            match resp {
+                Ok(text) => {
+                    if let Ok(env) = decode::<MediaSearchEnvelope>(req_url, &text) {
+                        for v in env.data.items {
+                            if !(v.object_type.is_empty() || v.object_type == "video") || v.url.is_empty() {
+                                continue;
+                            }
+                            let item = map_search_video(v);
+                            if seen.insert(item.url.clone()) {
+                                if item.is_live {
+                                    live_items.push(item);
+                                } else {
+                                    fallback_items.push(item);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if live_items.is_empty() && fallback_items.is_empty() {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            return Ok(SearchPage::default());
+        }
+
+        live_items.sort_by(|a, b| {
+            b.view_count
+                .cmp(&a.view_count)
+                .then_with(|| b.published_at.cmp(&a.published_at))
+        });
+
+        let items = if !live_items.is_empty() {
+            live_items
+        } else {
+            fallback_items
+        };
+
+        Ok(SearchPage {
+            items,
+            next_page: String::new(),
+        })
+    }
+
     pub fn search(&self, query: &str, page: &str) -> Result<SearchPage, Report> {
         let query = query.trim();
         if query.is_empty() {
