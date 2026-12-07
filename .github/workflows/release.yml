@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CRATE: typetype_plugin_rumble
+  WASM: plugin.wasm
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Test
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Build
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown
+          cp "target/wasm32-unknown-unknown/release/$CRATE.wasm" "$WASM"
+          sha256sum "$WASM"
+
+      - name: Get the TypeType plugin tool
+        run: git clone --depth 1 --branch dev https://github.com/TypeType-Video/TypeType-Server-Go server
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache: false
+
+      - name: Validate and run the manifest tests with the server engine
+        run: |
+          (cd server && go build -o ../typetype-plugin ./cmd/typetype-plugin)
+          ./typetype-plugin validate "$WASM"
+          ./typetype-plugin test "$WASM"
+
+      - name: Check the tag matches the version
+        run: test "${GITHUB_REF_NAME#v}" = "$(cargo pkgid | sed 's/.*[#@]//')"
+
+      - name: Attest the build
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: ${{ env.WASM }}
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "$WASM" --verify-tag --title "$GITHUB_REF_NAME" --notes "Release $GITHUB_REF_NAME."
