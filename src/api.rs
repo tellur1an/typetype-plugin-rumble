@@ -38,6 +38,7 @@ pub struct SearchVideo {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct VideoAuthor {
+    pub verified_badge: bool,
     pub url: String,
     pub relative_url: String,
     pub thumb: Option<String>,
@@ -62,6 +63,7 @@ pub struct AutocompleteData {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct AutocompleteChannel {
+    pub verified_badge: bool,
     pub slug: String,
     pub name: String,
     pub title: String,
@@ -71,7 +73,6 @@ pub struct AutocompleteChannel {
     pub url: String,
     #[serde(deserialize_with = "de_i64")]
     pub followers: i64,
-    pub featured_video: Option<SearchVideo>,
 }
 
 #[derive(Deserialize, Default)]
@@ -89,6 +90,7 @@ pub struct OEmbedResponse {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct EmbedJsResponse {
+    pub share_url: Option<String>,
     pub title: String,
     pub author: Option<EmbedAuthor>,
     #[serde(deserialize_with = "de_i64")]
@@ -178,7 +180,7 @@ fn de_i64<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
 /// Parses ISO-8601 (`2026-12-05T12:00:00+00:00` / `Z`) timestamps to Unix milliseconds.
 pub fn parse_timestamp(s: &str) -> i64 {
     let b = s.as_bytes();
-    if b.len() < 19 {
+    if b.len() < 19 || !b.is_ascii() {
         return 0;
     }
     let Some(year) = s[0..4].parse::<i64>().ok() else {

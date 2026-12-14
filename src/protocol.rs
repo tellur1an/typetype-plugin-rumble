@@ -51,7 +51,20 @@ pub struct VideoItem {
 
 #[derive(Serialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
+pub struct ChannelItem {
+    pub url: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub description: String,
+    pub subscriber_count: i64,
+    pub verified: bool,
+}
+
+#[derive(Serialize, Default, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchPage {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<ChannelItem>,
     pub items: Vec<VideoItem>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub next_page: String,
@@ -73,6 +86,8 @@ pub struct Video {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub license: String,
     pub streams: Streams,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<VideoItem>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subtitles: Vec<Subtitle>,
 }
@@ -111,6 +126,7 @@ pub struct Subtitle {
 #[derive(Serialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
+    pub verified: bool,
     pub url: String,
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]

@@ -1,13 +1,14 @@
 //! Rumble service implementation for TypeType.
 
 use crate::api::{
-    AutocompleteEnvelope, EmbedJsResponse, MediaSearchEnvelope, OEmbedResponse, SearchVideo, parse_timestamp,
+    AutocompleteEnvelope, EmbedJsResponse, MediaSearchData, MediaSearchEnvelope, OEmbedResponse, SearchVideo,
+    parse_timestamp,
 };
 use crate::links::{
     HOST, RumbleTarget, abs_url, channel_url, extract_embed_id, parse_url, percent_encode, resolve_kind,
 };
 use crate::protocol::{
-    BAD_INPUT, Channel, NOT_FOUND, Report, SearchPage, StreamFile, Streams, UNAVAILABLE, Video, VideoItem,
+    BAD_INPUT, Channel, ChannelItem, NOT_FOUND, Report, SearchPage, StreamFile, Streams, UNAVAILABLE, Video, VideoItem,
 };
 use std::collections::HashSet;
 
@@ -84,6 +85,7 @@ impl<H: Http> Service<H> {
         };
 
         Ok(SearchPage {
+            channels: Vec::new(),
             items,
             next_page: String::new(),
         })
@@ -102,140 +104,86 @@ impl<H: Http> Service<H> {
             "https://{HOST}/service.php?api=7&name=media.search&q={}",
             percent_encode(query)
         );
-        let body = self.http.get(&url)?;
-        let env: MediaSearchEnvelope = decode(&url, &body)?;
-        let items = env
-            .data
-            .items
-            .into_iter()
-            .filter(|v| (v.object_type.is_empty() || v.object_type == "video") && !v.url.is_empty())
-            .map(map_search_video)
-            .collect();
+        let urls = [url.clone(), autocomplete_url(query)];
+        let mut results = self.http.get_all(&urls, BATCH_TIMEOUT_MS).into_iter();
+        let videos = results
+            .next()
+            .unwrap_or_else(|| Err(Report::new(UNAVAILABLE, "missing search response")))
+            .and_then(|body| decode::<MediaSearchEnvelope>(&url, &body));
+        let channels = results
+            .next()
+            .and_then(Result::ok)
+            .map(|body| channel_cards(&body))
+            .unwrap_or_default();
+        let items = match videos {
+            Ok(env) => env
+                .data
+                .items
+                .into_iter()
+                .filter(valid_video)
+                .map(map_search_video)
+                .collect(),
+            Err(e) if channels.is_empty() => return Err(e),
+            Err(_) => Vec::new(),
+        };
         Ok(SearchPage {
+            channels,
             items,
-            next_page: String::new(),
+            ..Default::default()
         })
     }
 
     pub fn channel(&self, url: &str, page: &str) -> Result<Channel, Report> {
-        let (kind, slug) = match parse_url(url) {
-            Some(RumbleTarget::Channel { kind, slug }) => (kind, slug),
-            _ => return Err(Report::new(BAD_INPUT, format!("not a Rumble channel URL: {url}"))),
+        let Some(RumbleTarget::Channel { kind, slug }) = parse_url(url) else {
+            return Err(Report::new(BAD_INPUT, "invalid channel URL"));
         };
-
-        let slug_lower = slug.to_ascii_lowercase();
-        let ac_url = format!(
-            "https://{HOST}/service.php?api=7&name=search.autocomplete&query={}",
-            percent_encode(&slug)
-        );
-        let ac_body = self.http.get(&ac_url)?;
-        let ac: AutocompleteEnvelope = decode(&ac_url, &ac_body)?;
-
-        let matched = ac.data.channels.into_iter().find(|c| {
-            c.slug.eq_ignore_ascii_case(&slug)
-                || c.name.eq_ignore_ascii_case(&slug)
-                || c.url
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&slug))
-        });
-
-        let mut channel = if let Some(ch) = matched {
-            let mut videos = Vec::new();
-            if page.is_empty()
-                && let Some(fv) = ch.featured_video
-                && !fv.url.is_empty()
-            {
-                videos.push(map_search_video(fv));
-            }
-            Channel {
-                url: if ch.url.is_empty() {
-                    channel_url(kind, &slug)
-                } else {
-                    abs_url(&ch.url)
-                },
-                name: if ch.title.is_empty() { slug.clone() } else { ch.title },
-                avatar_url: ch.thumb.unwrap_or_default(),
-                description: ch.description.unwrap_or_default(),
-                subscriber_count: ch.followers,
-                banner_url: ch.backsplash.unwrap_or_default(),
-                videos,
-                next_page: String::new(),
-            }
+        let number = if page.is_empty() {
+            1
         } else {
-            Channel {
-                url: channel_url(kind, &slug),
-                name: slug.clone(),
-                ..Default::default()
-            }
+            page.parse::<u32>()
+                .ok()
+                .filter(|n| *n >= 2 && *n < u32::MAX)
+                .ok_or_else(|| Report::new(BAD_INPUT, "invalid channel page"))?
         };
-
-        if page.is_empty() {
-            let mut urls = vec![
-                format!(
-                    "https://{HOST}/service.php?api=7&name=media.search&q={}",
-                    percent_encode(&slug)
-                ),
-                format!(
-                    "https://{HOST}/service.php?api=7&name=media.search&q={}&sort=date",
-                    percent_encode(&slug)
-                ),
-            ];
-            if !channel.name.eq_ignore_ascii_case(&slug) {
-                urls.push(format!(
-                    "https://{HOST}/service.php?api=7&name=media.search&q={}",
-                    percent_encode(&channel.name)
-                ));
-                urls.push(format!(
-                    "https://{HOST}/service.php?api=7&name=media.search&q={}&sort=date",
-                    percent_encode(&channel.name)
-                ));
-            }
-
-            let mut seen: HashSet<String> = channel.videos.iter().map(|v| v.url.clone()).collect();
-            let mut found_author = !channel.avatar_url.is_empty() || channel.subscriber_count > 0;
-
-            for (req_url, resp) in urls.iter().zip(self.http.get_all(&urls, BATCH_TIMEOUT_MS)) {
-                let Ok(text) = resp else { continue };
-                let Ok(env) = decode::<MediaSearchEnvelope>(req_url, &text) else {
-                    continue;
-                };
-                for v in env.data.items {
-                    if !matches_channel(&v, &slug_lower) {
-                        continue;
-                    }
-                    if !found_author && let Some(by) = &v.by {
-                        if !by.name.is_empty() {
-                            channel.name = by.name.clone();
-                        }
-                        if let Some(t) = &by.thumb {
-                            channel.avatar_url = t.clone();
-                        }
-                        channel.subscriber_count = by.followers;
-                        if !by.url.is_empty() {
-                            channel.url = abs_url(&by.url);
-                        }
-                        found_author = true;
-                    }
-                    let item = map_search_video(v);
-                    if !item.url.is_empty() && seen.insert(item.url.clone()) {
-                        channel.videos.push(item);
-                    }
-                }
-            }
-
-            channel.videos.sort_by(|a, b| {
-                b.is_live
-                    .cmp(&a.is_live)
-                    .then_with(|| b.published_at.cmp(&a.published_at))
-            });
-
-            if !found_author && channel.videos.is_empty() {
-                return Err(Report::new(NOT_FOUND, format!("channel not found: {slug}")));
+        let canonical = channel_url(kind, &slug);
+        let listing = if number == 1 {
+            canonical.clone()
+        } else {
+            format!("{canonical}?page={number}")
+        };
+        let urls = [listing, autocomplete_url(&slug)];
+        let mut responses = self.http.get_all(&urls, BATCH_TIMEOUT_MS).into_iter();
+        let body = responses
+            .next()
+            .unwrap_or_else(|| Err(Report::new(UNAVAILABLE, "missing channel response")))?;
+        let mut channel = grid(&body, &canonical);
+        if let Some(Ok(json)) = responses.next()
+            && let Ok(ac) = serde_json::from_str::<AutocompleteEnvelope>(&json)
+            && let Some(c) = ac.data.channels.into_iter().find(|c| same_channel(&c.url, &canonical))
+        {
+            channel.name = if c.title.is_empty() { slug.clone() } else { c.title };
+            channel.description = c.description.unwrap_or_default();
+            channel.verified = c.verified_badge;
+            channel.subscriber_count = c.followers;
+            channel.banner_url = c.backsplash.as_deref().map(abs_url).unwrap_or_default();
+            if let Some(icon) = c.thumb.filter(|s| !s.is_empty()) {
+                channel.avatar_url = abs_url(&icon);
             }
         }
-
+        for item in &mut channel.videos {
+            if item.uploader_avatar_url.is_empty() {
+                item.uploader_avatar_url.clone_from(&channel.avatar_url);
+            }
+            if item.uploader_name.is_empty() {
+                item.uploader_name.clone_from(&channel.name);
+            }
+        }
+        if channel.name.is_empty() {
+            return Err(Report::new(NOT_FOUND, "channel not found"));
+        }
+        if body.contains(&format!("href=\"/{kind}/{slug}?page={}\"", number + 1)) {
+            channel.next_page = (number + 1).to_string();
+        }
         Ok(channel)
     }
 
@@ -302,12 +250,47 @@ impl<H: Http> Service<H> {
         let is_live = ej.live == 2;
         let published_at = ej.pub_date.as_deref().map(parse_timestamp).unwrap_or(0);
 
+        // Optional enrichment must never prevent an otherwise playable video.
+        let mut feed = Channel::default();
+        if let Some(RumbleTarget::Channel { kind, slug }) = parse_url(&uploader_url) {
+            let url = channel_url(kind, &slug);
+            if let Some(Ok(body)) = self.http.get_all(std::slice::from_ref(&url), 2000).pop() {
+                feed = grid(&body, &url);
+            }
+        }
+        // Embed links have a different ID from the public watch page.
+        let share_id = ej
+            .share_url
+            .as_deref()
+            .and_then(|u| u.split_once("/share/"))
+            .and_then(|(_, tail)| tail.split(['?', '#', '/']).next())
+            .filter(|id| !id.is_empty());
+        let mut view_count = 0;
+        feed.videos.retain(|v| {
+            let video_id = v.url.rsplit('/').next().and_then(|s| s.split(['-', '.']).next());
+            if v.url == canonical_url || (share_id.is_some() && video_id == share_id) {
+                view_count = v.view_count;
+                false
+            } else {
+                true
+            }
+        });
+        feed.videos.truncate(12);
         Ok(Video {
+            related: feed.videos,
             item: VideoItem {
                 url: canonical_url,
-                title,
+                title: title
+                    .replace("&quot;", "\"")
+                    .replace("&#039;", "'")
+                    .replace("&#39;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&"),
                 thumbnail_url,
                 uploader_name,
+                uploader_avatar_url: feed.avatar_url,
+                view_count,
                 uploader_url,
                 duration_seconds: if is_live { 0 } else { duration_seconds },
                 published_at,
@@ -320,19 +303,88 @@ impl<H: Http> Service<H> {
     }
 }
 
-fn matches_channel(v: &SearchVideo, slug_lower: &str) -> bool {
-    let Some(by) = &v.by else {
-        return false;
+fn autocomplete_url(query: &str) -> String {
+    format!(
+        "https://{HOST}/service.php?api=7&name=search.autocomplete&query={}",
+        percent_encode(query)
+    )
+}
+
+fn same_channel(raw: &str, canonical: &str) -> bool {
+    abs_url(raw).trim_end_matches('/').eq_ignore_ascii_case(canonical)
+}
+
+fn channel_cards(body: &str) -> Vec<ChannelItem> {
+    let Ok(ac) = serde_json::from_str::<AutocompleteEnvelope>(body) else {
+        return Vec::new();
     };
-    let tail = by.relative_url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    if tail.eq_ignore_ascii_case(slug_lower) {
-        return true;
+    ac.data
+        .channels
+        .into_iter()
+        .filter_map(|ch| {
+            let url = abs_url(&ch.url);
+            let RumbleTarget::Channel { kind, slug } = parse_url(&url)? else {
+                return None;
+            };
+            Some(ChannelItem {
+                url: channel_url(kind, &slug),
+                name: if ch.title.is_empty() { slug } else { ch.title },
+                avatar_url: ch.thumb.as_deref().map(abs_url).unwrap_or_default(),
+                description: ch.description.unwrap_or_default(),
+                subscriber_count: ch.followers,
+                verified: ch.verified_badge,
+            })
+        })
+        .collect()
+}
+
+fn valid_video(v: &SearchVideo) -> bool {
+    (v.object_type.is_empty() || v.object_type == "video")
+        && !v.title.trim().is_empty()
+        && (!v.url.is_empty() || !v.relative_url.is_empty())
+}
+
+// Rumble splits uploads into grids around the shorts row. Ignore other widgets,
+// reposts and similarly named /user/ accounts on a /c/ page (and vice versa).
+fn grid(body: &str, url: &str) -> Channel {
+    let mut channel = Channel {
+        url: url.to_owned(),
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+    for section in body.split("<rum-videos-grid").skip(1) {
+        let Some((_, script)) = section.split_once("<script type=\"application/json\">") else {
+            continue;
+        };
+        let Some((json, _)) = script.split_once("</script>") else {
+            continue;
+        };
+        let Ok(data) = serde_json::from_str::<MediaSearchData>(json) else {
+            continue;
+        };
+        for v in data.items.into_iter().filter(valid_video) {
+            let Some(by) = &v.by else { continue };
+            if !same_channel(if by.url.is_empty() { &by.relative_url } else { &by.url }, url) {
+                continue;
+            }
+            channel.verified |= by.verified_badge;
+            channel.subscriber_count = channel.subscriber_count.max(by.followers);
+            let item = map_search_video(v);
+            if channel.name.is_empty() {
+                channel.name = item.uploader_name.clone();
+            }
+            if channel.avatar_url.is_empty() {
+                channel.avatar_url = item.uploader_avatar_url.clone();
+            }
+            if seen.insert(item.url.clone()) {
+                channel.videos.push(item);
+            }
+        }
     }
-    by.url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .is_some_and(|s| s.eq_ignore_ascii_case(slug_lower))
+    channel
+        .videos
+        .sort_by_key(|v| std::cmp::Reverse((v.is_live, v.published_at)));
+    channel
 }
 
 fn map_search_video(v: SearchVideo) -> VideoItem {
@@ -361,12 +413,16 @@ fn map_search_video(v: SearchVideo) -> VideoItem {
                 }
             })
             .unwrap_or_default();
-    let uploader_avatar_url = v.by.as_ref().and_then(|b| b.thumb.clone()).unwrap_or_default();
+    let uploader_avatar_url =
+        v.by.as_ref()
+            .and_then(|b| b.thumb.as_deref())
+            .map(abs_url)
+            .unwrap_or_default();
 
     VideoItem {
         url,
         title: v.title,
-        thumbnail_url: v.thumb.unwrap_or_default(),
+        thumbnail_url: v.thumb.as_deref().map(abs_url).unwrap_or_default(),
         uploader_name,
         uploader_url,
         uploader_avatar_url,
@@ -496,28 +552,55 @@ mod tests {
     }
 
     #[test]
-    fn channel_combines_autocomplete_and_filtered_search() {
+    fn channel_reads_exact_owner_from_both_grids() {
         let http = FakeHttp::new()
-            .on_get(
-                "https://rumble.com/service.php?api=7&name=search.autocomplete&query=demo",
-                r#"{"data":{"channels":[{"slug":"demo","title":"Demo Show","followers":1000,"url":"https://rumble.com/c/demo","featured_video":{"url":"https://rumble.com/v1-live.html","title":"Live Now","live":true,"watching_now":50,"by":{"name":"Demo Show","relative_url":"/c/demo"}}}]}}"#,
-            )
-            .on_get(
-                "https://rumble.com/service.php?api=7&name=media.search&q=demo",
-                r#"{"data":{"items":[{"url":"https://rumble.com/v2-vod.html","title":"VOD 1","duration":60,"by":{"name":"Demo Show","relative_url":"/c/demo"}},{"url":"https://rumble.com/v3-other.html","title":"Other","duration":60,"by":{"name":"Someone Else","relative_url":"/c/other"}}]}}"#,
-            );
+            .on_get("https://rumble.com/c/demo",r#"
+                <rum-videos-grid><script type="application/json">{"items":[
+                    {"url":"/v1-live.html","title":"Live Now","live":true,"by":{"relative_url":"/c/demo","name":"Demo Show"}}
+                ]}</script></rum-videos-grid>
+                <rum-videos-grid><script type="application/json">{"items":[
+                    {"relative_url":"/v2-vod.html","title":"VOD 1","by":{"relative_url":"/c/demo"}},
+                    {"relative_url":"/v2-vod.html","title":"Duplicate","by":{"relative_url":"/c/demo"}},
+                    {"url":"/v3-other.html","title":"Wrong","by":{"relative_url":"/user/demo"}}
+                ]}</script></rum-videos-grid><a href="/c/demo?page=2">"#)
+            .on_get("https://rumble.com/service.php?api=7&name=search.autocomplete&query=demo",
+                r#"{"data":{"channels":[{"title":"Demo Show","followers":1000,"url":"https://rumble.com/c/demo","thumb":"/icon.png"}]}}"#);
         let ch = Service { http }.channel("https://rumble.com/c/demo", "").unwrap();
         assert_eq!(ch.name, "Demo Show");
         assert_eq!(ch.subscriber_count, 1000);
+        assert_eq!(ch.next_page, "2");
         assert_eq!(ch.videos.len(), 2);
         assert!(ch.videos[0].is_live);
         assert_eq!(ch.videos[1].title, "VOD 1");
+        assert_eq!(ch.videos[1].uploader_avatar_url, "https://rumble.com/icon.png");
+    }
+
+    #[test]
+    fn embed_uses_creator_icon_and_excludes_current_watch_link() {
+        let http = FakeHttp::new()
+            .on_get("https://rumble.com/embedJS/u3/?request=video&ver=2&v=vabc",
+                r#"{"title":"A &amp; B","author":{"url":"/c/demo"},"share_url":"https://rumble.com/share/v123?src=x","ua":{"hls":{"auto":{"url":"https://rumble.com/a.m3u8"}}}}"#)
+            .on_get("https://rumble.com/c/demo",r#"<rum-videos-grid><script type="application/json">{"items":[
+                {"url":"/v123-current.html","title":"Current","views":95,"by":{"url":"/c/demo","thumb":"/avatar.png"}},
+                {"url":"/v456-next.html","title":"Next","by":{"url":"/c/demo"}}
+            ]}</script></rum-videos-grid>"#);
+        let v = Service { http }.video("https://rumble.com/embed/vabc/").unwrap();
+        assert_eq!(v.item.title, "A & B");
+        assert_eq!(v.item.view_count, 95);
+        assert_eq!(v.item.uploader_avatar_url, "https://rumble.com/avatar.png");
+        assert_eq!(v.related.len(), 1);
+        assert_eq!(v.related[0].title, "Next");
     }
 
     #[test]
     fn missing_embed_reports_not_found() {
-        let http = FakeHttp::new().on_get("https://rumble.com/embedJS/u3/?request=video&ver=2&v=v0000", "false");
-        let err = Service { http }.video("https://rumble.com/embed/v0000/").unwrap_err();
+        let http = FakeHttp::new().on_get(
+            "https://rumble.com/embedJS/u3/?request=video&ver=2&v=vzzzzzzzzzzzzzz",
+            "false",
+        );
+        let err = Service { http }
+            .video("https://rumble.com/embed/vzzzzzzzzzzzzzz/")
+            .unwrap_err();
         assert_eq!(err.code, NOT_FOUND);
     }
 }

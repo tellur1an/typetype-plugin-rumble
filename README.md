@@ -4,9 +4,11 @@ A [TypeType](https://github.com/TypeType-Video/TypeType) WebAssembly plugin for 
 
 ## Capabilities
 
-- **Search**: Searches Rumble videos via `service.php?api=7&name=media.search`.
-- **Channel**: Fetches channel metadata and featured/live video via `search.autocomplete`, combined with channel-filtered `media.search` results (`https://rumble.com/c/<slug>` and `https://rumble.com/user/<slug>`).
+- **Search**: Combines video search and channel autocomplete with verified badges, avatars and follower counts.
+- **Channel**: Reads paginated uploads directly from the public channel grids and matches the full creator URL (`https://rumble.com/c/<slug>` and `https://rumble.com/user/<slug>`).
 - **Video**: Resolves `https://rumble.com/v...` and `https://rumble.com/embed/...` links via `oembed.json` + `embedJS/u3` to direct HLS/MP4 streams (both VOD and live DVR).
+
+TypeType 1.23 can show channel cards in search and up to 12 other recordings from the same creator on the watch page. Playback can proceed when optional creator metadata is unavailable.
 
 ## Build & Upload
 
