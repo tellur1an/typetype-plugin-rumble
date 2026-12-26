@@ -19,6 +19,8 @@ pub struct MediaSearchData {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct SearchVideo {
+    pub rumble_votes: Option<Votes>,
+    pub tags: Option<Vec<String>>,
     pub object_type: String,
     pub url: String,
     pub relative_url: String,
@@ -33,6 +35,13 @@ pub struct SearchVideo {
     #[serde(deserialize_with = "de_i64")]
     pub views: i64,
     pub by: Option<VideoAuthor>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Votes {
+    pub num_votes_up: i64,
+    pub num_votes_down: i64,
 }
 
 #[derive(Deserialize, Default)]
@@ -90,6 +99,7 @@ pub struct OEmbedResponse {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct EmbedJsResponse {
+    pub cc: Option<serde_json::Value>,
     pub share_url: Option<String>,
     pub title: String,
     pub author: Option<EmbedAuthor>,
@@ -122,6 +132,8 @@ pub struct EmbedLegacyStreams {
 pub struct EmbedStreams {
     #[serde(deserialize_with = "de_stream_map")]
     pub hls: BTreeMap<String, EmbedStreamEntry>,
+    #[serde(deserialize_with = "de_stream_map")]
+    pub audio: BTreeMap<String, EmbedStreamEntry>,
     #[serde(deserialize_with = "de_stream_map")]
     pub mp4: BTreeMap<String, EmbedStreamEntry>,
 }

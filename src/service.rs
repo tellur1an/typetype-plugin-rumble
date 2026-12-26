@@ -8,7 +8,8 @@ use crate::links::{
     HOST, RumbleTarget, abs_url, channel_url, extract_embed_id, parse_url, percent_encode, resolve_kind,
 };
 use crate::protocol::{
-    BAD_INPUT, Channel, ChannelItem, NOT_FOUND, Report, SearchPage, StreamFile, Streams, UNAVAILABLE, Video, VideoItem,
+    BAD_INPUT, Channel, ChannelItem, NOT_FOUND, Report, SearchPage, StreamFile, Streams, Subtitle, UNAVAILABLE, Video,
+    VideoItem,
 };
 use std::collections::HashSet;
 
@@ -29,10 +30,36 @@ impl<H: Http> Service<H> {
     }
 
     pub fn trending(&self, page: &str) -> Result<SearchPage, Report> {
-        if !page.is_empty() {
-            return Ok(SearchPage::default());
+        let number = page_number(page)?;
+        let url = if number == 1 {
+            format!("https://{HOST}/browse/live")
+        } else {
+            format!("https://{HOST}/browse/live?page={number}")
+        };
+        let result = self
+            .http
+            .get_all(&[url], 3500)
+            .pop()
+            .ok_or_else(|| Report::new(UNAVAILABLE, "missing live directory"))?;
+        match result {
+            Ok(body) => {
+                let items = live_cards(&body);
+                if !items.is_empty() || number > 1 {
+                    let mut page = SearchPage {
+                        items,
+                        ..Default::default()
+                    };
+                    if !page.items.is_empty() && body.contains(&format!("href=\"/browse/live?page={}\"", number + 1)) {
+                        page.next_page = (number + 1).to_string();
+                    }
+                    return Ok(page);
+                }
+            }
+            Err(e) if number > 1 => return Err(e),
+            Err(_) => {}
         }
 
+        // Older directory layouts may not contain live cards.
         let urls = vec![
             format!("https://{HOST}/service.php?api=7&name=media.search&q=live&sort=date"),
             format!("https://{HOST}/service.php?api=7&name=media.search&q=live&sort=views"),
@@ -96,15 +123,25 @@ impl<H: Http> Service<H> {
         if query.is_empty() {
             return Err(Report::new(BAD_INPUT, "empty query"));
         }
-        if !page.is_empty() {
-            return Ok(SearchPage::default());
-        }
-
-        let url = format!(
+        let offset = if page.is_empty() {
+            0
+        } else {
+            page.parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| Report::new(BAD_INPUT, "invalid search offset"))?
+        };
+        let mut url = format!(
             "https://{HOST}/service.php?api=7&name=media.search&q={}",
             percent_encode(query)
         );
-        let urls = [url.clone(), autocomplete_url(query)];
+        if offset > 0 {
+            url.push_str(&format!("&offset={offset}"));
+        }
+        let mut urls = vec![url.clone()];
+        if offset == 0 {
+            urls.push(autocomplete_url(query));
+        }
         let mut results = self.http.get_all(&urls, BATCH_TIMEOUT_MS).into_iter();
         let videos = results
             .next()
@@ -115,6 +152,14 @@ impl<H: Http> Service<H> {
             .and_then(Result::ok)
             .map(|body| channel_cards(&body))
             .unwrap_or_default();
+        let mut next_page = String::new();
+        if let Ok(env) = &videos
+            && env.data.has_more
+            && !env.data.items.is_empty()
+            && let Some(next) = offset.checked_add(env.data.items.len() as u32)
+        {
+            next_page = next.to_string();
+        }
         let items = match videos {
             Ok(env) => env
                 .data
@@ -129,7 +174,7 @@ impl<H: Http> Service<H> {
         Ok(SearchPage {
             channels,
             items,
-            ..Default::default()
+            next_page,
         })
     }
 
@@ -137,14 +182,7 @@ impl<H: Http> Service<H> {
         let Some(RumbleTarget::Channel { kind, slug }) = parse_url(url) else {
             return Err(Report::new(BAD_INPUT, "invalid channel URL"));
         };
-        let number = if page.is_empty() {
-            1
-        } else {
-            page.parse::<u32>()
-                .ok()
-                .filter(|n| *n >= 2 && *n < u32::MAX)
-                .ok_or_else(|| Report::new(BAD_INPUT, "invalid channel page"))?
-        };
+        let number = page_number(page)?;
         let canonical = channel_url(kind, &slug);
         let listing = if number == 1 {
             canonical.clone()
@@ -156,7 +194,7 @@ impl<H: Http> Service<H> {
         let body = responses
             .next()
             .unwrap_or_else(|| Err(Report::new(UNAVAILABLE, "missing channel response")))?;
-        let mut channel = grid(&body, &canonical);
+        let mut channel = grid(&body, &canonical, |_| true);
         if let Some(Ok(json)) = responses.next()
             && let Ok(ac) = serde_json::from_str::<AutocompleteEnvelope>(&json)
             && let Some(c) = ac.data.channels.into_iter().find(|c| same_channel(&c.url, &canonical))
@@ -250,14 +288,6 @@ impl<H: Http> Service<H> {
         let is_live = ej.live == 2;
         let published_at = ej.pub_date.as_deref().map(parse_timestamp).unwrap_or(0);
 
-        // Optional enrichment must never prevent an otherwise playable video.
-        let mut feed = Channel::default();
-        if let Some(RumbleTarget::Channel { kind, slug }) = parse_url(&uploader_url) {
-            let url = channel_url(kind, &slug);
-            if let Some(Ok(body)) = self.http.get_all(std::slice::from_ref(&url), 2000).pop() {
-                feed = grid(&body, &url);
-            }
-        }
         // Embed links have a different ID from the public watch page.
         let share_id = ej
             .share_url
@@ -265,19 +295,45 @@ impl<H: Http> Service<H> {
             .and_then(|u| u.split_once("/share/"))
             .and_then(|(_, tail)| tail.split(['?', '#', '/']).next())
             .filter(|id| !id.is_empty());
+        let mut feed = Channel::default();
+        let mut votes = crate::api::Votes::default();
+        let mut tags = Vec::new();
         let mut view_count = 0;
-        feed.videos.retain(|v| {
-            let video_id = v.url.rsplit('/').next().and_then(|s| s.split(['-', '.']).next());
-            if v.url == canonical_url || (share_id.is_some() && video_id == share_id) {
-                view_count = v.view_count;
-                false
-            } else {
-                true
+        if let Some(RumbleTarget::Channel { kind, slug }) = parse_url(&uploader_url) {
+            let url = channel_url(kind, &slug);
+            if let Some(Ok(body)) = self.http.get_all(std::slice::from_ref(&url), 2000).pop() {
+                feed = grid(&body, &url, |v| {
+                    let link = if v.url.is_empty() { &v.relative_url } else { &v.url };
+                    let video_id = link.rsplit('/').next().and_then(|s| s.split(['-', '.']).next());
+                    if abs_url(link) == canonical_url || (share_id.is_some() && video_id == share_id) {
+                        votes = v.rumble_votes.take().unwrap_or_default();
+                        tags = v
+                            .tags
+                            .take()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|t| t.chars().count() <= 100)
+                            .take(50)
+                            .collect();
+
+                        view_count = if v.live && v.watching_now > 0 {
+                            v.watching_now
+                        } else {
+                            v.views
+                        };
+                        return false;
+                    }
+                    true
+                });
             }
-        });
+        }
         feed.videos.truncate(12);
         Ok(Video {
             related: feed.videos,
+            like_count: votes.num_votes_up.max(0),
+            dislike_count: votes.num_votes_down.max(0),
+            tags,
+            subtitles: captions(ej.cc.as_ref()),
             item: VideoItem {
                 url: canonical_url,
                 title: title
@@ -301,6 +357,109 @@ impl<H: Http> Service<H> {
             ..Default::default()
         })
     }
+}
+
+fn page_number(page: &str) -> Result<u32, Report> {
+    Ok(if page.is_empty() {
+        1
+    } else {
+        page.parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 2 && *n < u32::MAX)
+            .ok_or_else(|| Report::new(BAD_INPUT, "invalid page"))?
+    })
+}
+
+fn live_cards(body: &str) -> Vec<VideoItem> {
+    fn attr<'a>(card: &'a str, marker: &str, key: &str) -> Option<&'a str> {
+        let tag = card.split_once(marker)?.1.split_once('>')?.0;
+        Some(tag.split_once(key)?.1.split_once('"')?.0)
+    }
+    let mut seen = HashSet::new();
+    body.split("videostream thumbnail__grid-item")
+        .skip(1)
+        .filter_map(|card| {
+            if !card.contains("videostream__status--live") {
+                return None;
+            }
+            let RumbleTarget::Video { url } = parse_url(&abs_url(attr(card, "videostream__link", "href=\"")?))? else {
+                return None;
+            };
+            let title = attr(card, "thumbnail__title", "title=\"")?.trim();
+            if title.is_empty() || !seen.insert(url.clone()) {
+                return None;
+            }
+            let author = attr(card, "channel__link", "href=\"")
+                .unwrap_or_default()
+                .split('?')
+                .next()
+                .unwrap_or_default();
+            let uploader_url = match parse_url(&abs_url(author)) {
+                Some(RumbleTarget::Channel { kind, slug }) => channel_url(kind, &slug),
+                _ => String::new(),
+            };
+            let viewers = card
+                .split_once("videostream__number\">")
+                .and_then(|(_, s)| s.split_once('<'))
+                .map(|(v, _)| v.trim())
+                .unwrap_or_default();
+            let (n, scale) = if let Some(n) = viewers.strip_suffix('K') {
+                (n, 1000.)
+            } else if let Some(n) = viewers.strip_suffix('M') {
+                (n, 1_000_000.)
+            } else {
+                (viewers, 1.)
+            };
+            Some(VideoItem {
+                url,
+                title: title.to_string(),
+                is_live: true,
+                uploader_url,
+                uploader_name: attr(card, "channel__name", "title=\"").unwrap_or_default().to_string(),
+                thumbnail_url: abs_url(attr(card, "thumbnail__image", "src=\"").unwrap_or_default()),
+                uploader_avatar_url: abs_url(attr(card, "channel__image", "src=\"").unwrap_or_default()),
+                view_count: (n.parse::<f64>().unwrap_or_default() * scale) as i64,
+                ..Default::default()
+            })
+        })
+        .take(100)
+        .collect()
+}
+
+fn media_url(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(host, _)| {
+            !host.contains('@')
+                && (host == "rumble.com" || host.ends_with(".rumble.com") || host.ends_with(".rumble.cloud"))
+        })
+}
+
+fn captions(cc: Option<&serde_json::Value>) -> Vec<Subtitle> {
+    let Some(map) = cc.and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(key, v)| {
+            let path = v.get("path")?.as_str()?;
+            if !media_url(path) || !path.split('?').next()?.ends_with(".vtt") {
+                return None;
+            }
+            let language = key.strip_suffix("-auto").unwrap_or(key);
+            Some(Subtitle {
+                url: path.to_owned(),
+                language: language.to_owned(),
+                name: v
+                    .get("language")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(language)
+                    .to_owned(),
+                mime_type: "text/vtt",
+                auto_generated: key.ends_with("-auto"),
+            })
+        })
+        .take(64)
+        .collect()
 }
 
 fn autocomplete_url(query: &str) -> String {
@@ -346,7 +505,7 @@ fn valid_video(v: &SearchVideo) -> bool {
 
 // Rumble splits uploads into grids around the shorts row. Ignore other widgets,
 // reposts and similarly named /user/ accounts on a /c/ page (and vice versa).
-fn grid(body: &str, url: &str) -> Channel {
+fn grid(body: &str, url: &str, mut include: impl FnMut(&mut SearchVideo) -> bool) -> Channel {
     let mut channel = Channel {
         url: url.to_owned(),
         ..Default::default()
@@ -362,13 +521,14 @@ fn grid(body: &str, url: &str) -> Channel {
         let Ok(data) = serde_json::from_str::<MediaSearchData>(json) else {
             continue;
         };
-        for v in data.items.into_iter().filter(valid_video) {
+        for mut v in data.items.into_iter().filter(valid_video) {
             let Some(by) = &v.by else { continue };
             if !same_channel(if by.url.is_empty() { &by.relative_url } else { &by.url }, url) {
                 continue;
             }
             channel.verified |= by.verified_badge;
             channel.subscriber_count = channel.subscriber_count.max(by.followers);
+            let show = include(&mut v);
             let item = map_search_video(v);
             if channel.name.is_empty() {
                 channel.name = item.uploader_name.clone();
@@ -376,7 +536,7 @@ fn grid(body: &str, url: &str) -> Channel {
             if channel.avatar_url.is_empty() {
                 channel.avatar_url = item.uploader_avatar_url.clone();
             }
-            if seen.insert(item.url.clone()) {
+            if show && seen.insert(item.url.clone()) {
                 channel.videos.push(item);
             }
         }
@@ -480,6 +640,25 @@ fn extract_streams(ej: &EmbedJsResponse) -> Streams {
         }
     }
 
+    if (!hls.is_empty() || !files.is_empty())
+        && let Some(ua) = &ej.ua
+    {
+        for entry in ua
+            .audio
+            .values()
+            .filter(|e| media_url(&e.url) && e.url.split('?').next().is_some_and(|s| s.ends_with(".aac")))
+            .take(64usize.saturating_sub(files.len()))
+        {
+            files.push(StreamFile {
+                url: entry.url.clone(),
+                mime_type: "audio/aac",
+                kind: "audio",
+                height: 0,
+                fps: 0,
+                content_length: entry.meta.as_ref().map(|m| m.size).unwrap_or_default(),
+            });
+        }
+    }
     Streams {
         hls,
         dash: String::new(),
@@ -581,15 +760,70 @@ mod tests {
             .on_get("https://rumble.com/embedJS/u3/?request=video&ver=2&v=vabc",
                 r#"{"title":"A &amp; B","author":{"url":"/c/demo"},"share_url":"https://rumble.com/share/v123?src=x","ua":{"hls":{"auto":{"url":"https://rumble.com/a.m3u8"}}}}"#)
             .on_get("https://rumble.com/c/demo",r#"<rum-videos-grid><script type="application/json">{"items":[
-                {"url":"/v123-current.html","title":"Current","views":95,"by":{"url":"/c/demo","thumb":"/avatar.png"}},
+                {"url":"/v123-current.html","title":"Current","tags":["Dogs"],"rumble_votes":{"num_votes_up":8,"num_votes_down":1},"views":95,"by":{"url":"/c/demo","thumb":"/avatar.png"}},
                 {"url":"/v456-next.html","title":"Next","by":{"url":"/c/demo"}}
             ]}</script></rum-videos-grid>"#);
         let v = Service { http }.video("https://rumble.com/embed/vabc/").unwrap();
         assert_eq!(v.item.title, "A & B");
         assert_eq!(v.item.view_count, 95);
+        assert_eq!((v.like_count, v.dislike_count), (8, 1));
+        assert_eq!(v.tags, ["Dogs"]);
         assert_eq!(v.item.uploader_avatar_url, "https://rumble.com/avatar.png");
         assert_eq!(v.related.len(), 1);
         assert_eq!(v.related[0].title, "Next");
+    }
+
+    #[test]
+    fn live_directory_paginates_and_removes_tracking() {
+        let card = r#"<div class="videostream thumbnail__grid-item">
+                <span class="videostream__number">1.2K</span>
+                <div class="videostream__status--live"></div>
+                <a class="videostream__link" href="/vabc-news.html?track=x"></a>
+                <h3 class="thumbnail__title" title="News"></h3>
+                <a class="channel__link" href="/c/news?track=z"></a></div>"#;
+        let body = format!(r#"{card}{card}<a href="/browse/live?page=3">Next</a>"#);
+        let http = FakeHttp::new().on_get("https://rumble.com/browse/live?page=2", &body);
+        let page = Service { http }.trending("2").unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].view_count, 1200);
+        assert_eq!(page.items[0].url, "https://rumble.com/vabc-news.html");
+        assert_eq!(page.items[0].uploader_url, "https://rumble.com/c/news");
+        assert_eq!(page.next_page, "3");
+    }
+
+    #[test]
+    fn search_offsets_count_filtered_rows_and_stop_at_end() {
+        let http = FakeHttp::new()
+            .on_get(
+                "https://rumble.com/service.php?api=7&name=media.search&q=x",
+                r#"{"data":{"has_more":true,"items":[{},{"title":"A","url":"/vabc.html"}]}}"#,
+            )
+            .on_get(
+                "https://rumble.com/service.php?api=7&name=media.search&q=x&offset=2",
+                r#"{"data":{"items":[{"title":"B","url":"/vdef.html"}]}}"#,
+            );
+        let svc = Service { http };
+        let p = svc.search("x", "").unwrap();
+        assert_eq!(p.next_page, "2");
+        let last = svc.search("x", &p.next_page).unwrap();
+        assert_eq!(last.items[0].title, "B");
+        assert!(last.next_page.is_empty());
+        assert_eq!(svc.search("x", "-1").unwrap_err().code, BAD_INPUT);
+    }
+
+    #[test]
+    fn optional_tracks_are_filtered_and_audio_alone_is_not_video() {
+        let http=FakeHttp::new().on_get("https://rumble.com/embedJS/u3/?request=video&ver=2&v=vabc",r#"{
+            "title":"Demo","cc":{"en-auto":{"language":"English (auto)","path":"https://hugh.cdn.rumble.cloud/a.vtt"},"bad":{"path":"https://example.org/x.vtt"}},
+            "ua":{"hls":{"auto":{"url":"https://rumble.com/demo.m3u8"}},"audio":{"192":{"url":"https://hugh.cdn.rumble.cloud/a.aac","meta":{"size":123}}}}}"#);
+        let v = Service { http }.video("https://rumble.com/embed/vabc/").unwrap();
+        assert_eq!(v.subtitles.len(), 1);
+        assert!(v.subtitles[0].auto_generated);
+        assert_eq!(v.subtitles[0].language, "en");
+        assert_eq!(v.streams.files[0].kind, "audio");
+        let ej: EmbedJsResponse =
+            serde_json::from_str(r#"{"ua":{"audio":{"192":{"url":"https://rumble.com/a.aac"}}}}"#).unwrap();
+        assert!(extract_streams(&ej).files.is_empty());
     }
 
     #[test]
